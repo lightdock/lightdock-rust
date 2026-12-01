@@ -1,7 +1,9 @@
 use super::constants::{INTERFACE_CUTOFF2, MEMBRANE_PENALTY_SCORE};
 use super::qt::Quaternion;
+use super::sasa::atom_areas;
 use super::scoring::{membrane_intersection, satisfied_restraints, Score};
-use pdbtbx::PDB;
+use super::solvation::atom_solvation;
+use pdbtbx::{Element, PDB};
 use std::collections::HashMap;
 
 use log::{info, warn};
@@ -25,6 +27,9 @@ const VDW_DIST_CUTOFF: f64 = 10.0;
 const VDW_DIST_CUTOFF2: f64 = VDW_DIST_CUTOFF * VDW_DIST_CUTOFF;
 const ELEC_MAX_CUTOFF: f64 = MAX_ES_CUTOFF * EPSILON / FACTOR;
 const ELEC_MIN_CUTOFF: f64 = MIN_ES_CUTOFF * EPSILON / FACTOR;
+const SCORING_VDW_WEIGHT: f64 = 0.1;
+const SOLVATION_DIST_CUTOFF: f64 = 6.4;
+const SOLVATION_DIST_CUTOFF2: f64 = SOLVATION_DIST_CUTOFF * SOLVATION_DIST_CUTOFF;
 
 pub fn atoms_in_residues(residue_name: &str) -> &'static [&'static str] {
     match residue_name {
@@ -247,6 +252,11 @@ pub struct PYDOCKDockingModel {
     pub vdw_radii: Vec<f64>,
     pub vdw_charges: Vec<f64>,
     pub ele_charges: Vec<f64>,
+    pub hydrogens: Vec<bool>,
+    /// Desolvation energy per atom, zero for hydrogens
+    pub des_energy: Vec<f64>,
+    /// Accessible surface area of the heavy atoms in the unbound molecule, zero for hydrogens
+    pub sasa: Vec<f64>,
 }
 
 impl<'a> PYDOCKDockingModel {
@@ -268,9 +278,14 @@ impl<'a> PYDOCKDockingModel {
             vdw_radii: Vec::new(),
             vdw_charges: Vec::new(),
             ele_charges: Vec::new(),
+            hydrogens: Vec::new(),
+            des_energy: Vec::new(),
+            sasa: Vec::new(),
         };
 
         let mut atom_index: u64 = 0;
+        let mut heavy_atoms: Vec<usize> = Vec::new();
+        let mut heavy_radii: Vec<f64> = Vec::new();
         for chain in structure.chains() {
             for residue in chain.residues() {
                 let res_name = match residue.name() {
@@ -371,14 +386,58 @@ impl<'a> PYDOCKDockingModel {
                     };
                     model.vdw_radii.push(vdw_radius);
 
+                    // Desolvation only applies to heavy atoms
+                    let is_hydrogen = match atom.element() {
+                        Some(element) => *element == Element::H,
+                        None => atom_name.starts_with('H'),
+                    };
+                    model.hydrogens.push(is_hydrogen);
+                    if is_hydrogen {
+                        model.des_energy.push(0.0);
+                    } else {
+                        let (energy, radius) = match atom_solvation(res_name, atom_name, amber_type)
+                        {
+                            Some(values) => values,
+                            _ => panic!(
+                                "PYDOCK Error: Atom [{:?}] desolvation parameters not found",
+                                atom_id
+                            ),
+                        };
+                        model.des_energy.push(energy);
+                        heavy_atoms.push(atom_index as usize);
+                        heavy_radii.push(radius);
+                    }
+
                     model.coordinates.push([atom.x(), atom.y(), atom.z()]);
                     atom_index += 1;
                 }
             }
         }
         info!("Atoms read: {}", atom_index);
+
+        // Reference accessible surface area of the molecule on its own
+        let heavy_coordinates: Vec<[f64; 3]> =
+            heavy_atoms.iter().map(|&i| model.coordinates[i]).collect();
+        model.sasa = vec![0.0; model.coordinates.len()];
+        let areas = atom_areas(&heavy_coordinates, &heavy_radii);
+        for (&i, area) in heavy_atoms.iter().zip(areas) {
+            model.sasa[i] = area;
+        }
         model
     }
+}
+
+/// Desolvation of the atoms of a molecule given their squared distance to the closest
+/// heavy atom of the partner
+fn contact_solvation(model: &PYDOCKDockingModel, closest: &[f64]) -> f64 {
+    let mut total = 0.0;
+    for (i, &distance2) in closest.iter().enumerate() {
+        if distance2 <= SOLVATION_DIST_CUTOFF2 && distance2 > 0.0 && model.sasa[i] > 0.0 {
+            let buried_area = -10.0 * distance2.sqrt() + 65.0;
+            total += buried_area.min(model.sasa[i]) * model.des_energy[i];
+        }
+    }
+    total
 }
 
 pub struct PYDOCK {
@@ -483,6 +542,9 @@ impl Score for PYDOCK {
 
         let mut total_elec = 0.0;
         let mut total_vdw = 0.0;
+        // Squared distance of each heavy atom to the closest heavy atom of the partner
+        let mut receptor_closest = vec![f64::INFINITY; receptor_coordinates.len()];
+        let mut ligand_closest = vec![f64::INFINITY; ligand_coordinates.len()];
         for (i, ra) in receptor_coordinates.iter().enumerate() {
             let x1 = ra[0];
             let y1 = ra[1];
@@ -491,6 +553,12 @@ impl Score for PYDOCK {
                 let distance2 = (x1 - la[0]) * (x1 - la[0])
                     + (y1 - la[1]) * (y1 - la[1])
                     + (z1 - la[2]) * (z1 - la[2]);
+
+                // Closest heavy atoms, required for desolvation
+                if !self.receptor.hydrogens[i] && !self.ligand.hydrogens[j] {
+                    receptor_closest[i] = f64::min(receptor_closest[i], distance2);
+                    ligand_closest[j] = f64::min(ligand_closest[j], distance2);
+                }
 
                 // Electrostatics energy
                 if distance2 <= ELEC_DIST_CUTOFF2 {
@@ -526,7 +594,9 @@ impl Score for PYDOCK {
             }
         }
         total_elec = total_elec * FACTOR / EPSILON;
-        let score = (total_elec + total_vdw) * -1.0;
+        let total_solvation = contact_solvation(&self.receptor, &receptor_closest)
+            + contact_solvation(&self.ligand, &ligand_closest);
+        let score = (total_elec + SCORING_VDW_WEIGHT * total_vdw - total_solvation) * -1.0;
 
         // Bias the scoring depending on satisfied restraints
         let perc_receptor_restraints: f64 =
@@ -583,6 +653,43 @@ mod tests {
         let translation = vec![0., 0., 0.];
         let rotation = Quaternion::default();
         let energy = scoring.energy(&translation, &rotation, &Vec::new(), &Vec::new());
-        assert_eq!(energy, -364.88126358158974);
+        assert_eq!(energy, 7.188321109178787);
+    }
+
+    #[test]
+    fn test_1ay7() {
+        let cargo_path = match env::var("CARGO_MANIFEST_DIR") {
+            Ok(val) => val,
+            Err(_) => String::from("."),
+        };
+        let test_path: String = format!("{}/tests/1ay7", cargo_path);
+
+        let receptor_filename: String = format!("{}/1ay7_receptor.pdb", test_path);
+        let (receptor, _errors) =
+            pdbtbx::open(&receptor_filename, pdbtbx::StrictnessLevel::Strict).unwrap();
+
+        let ligand_filename: String = format!("{}/1ay7_ligand.pdb", test_path);
+        let (ligand, _errors) =
+            pdbtbx::open(&ligand_filename, pdbtbx::StrictnessLevel::Strict).unwrap();
+
+        let scoring = PYDOCK::new(
+            receptor,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            ligand,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
+        );
+
+        let translation = vec![0., 0., 0.];
+        let rotation = Quaternion::default();
+        let energy = scoring.energy(&translation, &rotation, &Vec::new(), &Vec::new());
+        // Value calculated by the cpydock function of the Python version
+        assert!((energy - -16.060513).abs() < 1e-6, "energy is {}", energy);
     }
 }
