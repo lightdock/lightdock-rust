@@ -8,7 +8,9 @@ pub mod dna;
 pub mod glowworm;
 pub mod pydock;
 pub mod qt;
+pub mod sasa;
 pub mod scoring;
+pub mod solvation;
 pub mod swarm;
 
 use log::info;
